@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>미니 마인크래프트</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #87CEEB; font-family: 'Segoe UI', sans-serif; }
+  #crosshair {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 20px; height: 20px; pointer-events: none; z-index: 10;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ''; position: absolute; background: rgba(255,255,255,0.9);
+  }
+  #crosshair::before { width: 2px; height: 20px; left: 9px; }
+  #crosshair::after { width: 20px; height: 2px; top: 9px; }
+
+  #hud {
+    position: fixed; top: 12px; left: 12px; color: white; z-index: 10;
+    background: rgba(0,0,0,0.45); padding: 10px 14px; border-radius: 8px;
+    font-size: 13px; line-height: 1.6; text-shadow: 1px 1px 2px black;
+  }
+  #hud b { color: #ffd54f; }
+
+  #hotbar {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 6px; z-index: 10;
+  }
+  .slot {
+    width: 48px; height: 48px; border: 2px solid #555; background: rgba(30,30,30,0.7);
+    display: flex; align-items: center; justify-content: center; border-radius: 4px;
+    box-sizing: border-box;
+  }
+  .slot.active { border-color: #fff; box-shadow: 0 0 8px rgba(255,255,255,0.8); }
+  .slot .swatch { width: 30px; height: 30px; border-radius: 2px; }
+
+  #blocker {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 20;
+    display: flex; align-items: center; justify-content: center; color: white;
+    text-align: center; cursor: pointer;
+  }
+  #blocker h1 { margin-bottom: 8px; }
+  #blocker p { margin: 4px 0; color: #ddd; font-size: 14px; }
+  #blocker.hidden { display: none; }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div>🖱 좌클릭: 블록 부수기 &nbsp; 우클릭: 블록 놓기</div>
+  <div>⌨ WASD 이동 &nbsp; Space/Shift 위아래 &nbsp; 1~5 블록 선택</div>
+  <div>블록: <b id="currentBlockName">잔디</b></div>
+</div>
+
+<div id="crosshair"></div>
+
+<div id="hotbar"></div>
+
+<div id="blocker">
+  <div>
+    <h1>🟩 미니 마인크래프트</h1>
+    <p>클릭해서 시작하기 (마우스 잠금)</p>
+    <p style="opacity:0.7">ESC로 마우스 잠금 해제</p>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ------------------------------------------------------------
+// 기본 설정
+// ------------------------------------------------------------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87CEEB);
+scene.fog = new THREE.Fog(0x87CEEB, 30, 90);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+camera.position.set(8, 12, 8);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+// 조명
+const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+sun.position.set(30, 50, 20);
+sun.castShadow = true;
+sun.shadow.camera.left = -40;
+sun.shadow.camera.right = 40;
+sun.shadow.camera.top = 40;
+sun.shadow.camera.bottom = -40;
+sun.shadow.mapSize.set(1024, 1024);
+scene.add(sun);
+scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+
+// ------------------------------------------------------------
+// 블록 종류
+// ------------------------------------------------------------
+const BLOCK_TYPES = {
+  grass: { name: '잔디', color: 0x5fa83a, top: 0x6bc93f },
+  dirt:  { name: '흙',   color: 0x8b5a2b },
+  stone: { name: '돌',   color: 0x8a8a8a },
+  wood:  { name: '나무', color: 0x8f6a3d },
+  sand:  { name: '모래', color: 0xe6d28c },
+};
+const BLOCK_KEYS = Object.keys(BLOCK_TYPES);
+let currentBlock = 'grass';
+
+// 핫바 UI 구성
+const hotbar = document.getElementById('hotbar');
+BLOCK_KEYS.forEach((key, i) => {
+  const slot = document.createElement('div');
+  slot.className = 'slot' + (key === currentBlock ? ' active' : '');
+  slot.dataset.key = key;
+  const swatch = document.createElement('div');
+  swatch.className = 'swatch';
+  swatch.style.background = '#' + BLOCK_TYPES[key].color.toString(16).padStart(6, '0');
+  slot.appendChild(swatch);
+  hotbar.appendChild(slot);
+});
+function selectBlock(key) {
+  currentBlock = key;
+  document.getElementById('currentBlockName').textContent = BLOCK_TYPES[key].name;
+  [...hotbar.children].forEach(s => s.classList.toggle('active', s.dataset.key === key));
+}
+
+// 큐브 지오메트리 (재사용)
+const cubeGeo = new THREE.BoxGeometry(1, 1, 1);
+const materialCache = {};
+function getMaterial(key, isTop) {
+  const type = BLOCK_TYPES[key];
+  const color = isTop && type.top ? type.top : type.color;
+  const cacheKey = key + (isTop ? '_top' : '');
+  if (!materialCache[cacheKey]) {
+    materialCache[cacheKey] = new THREE.MeshLambertMaterial({ color });
+  }
+  return materialCache[cacheKey];
+}
+
+// ------------------------------------------------------------
+// 월드 데이터 (key: "x,y,z" -> blockType)
+// ------------------------------------------------------------
+const world = new Map();
+const meshMap = new Map();
+const WORLD_SIZE = 24; // 한 변 길이
+
+function simpleNoise(x, z) {
+  // 간단한 의사 노이즈 (사인 합성)
+  return Math.floor(
+    2 * Math.sin(x * 0.25) + 2 * Math.cos(z * 0.2) +
+    1.5 * Math.sin((x + z) * 0.12) + 4
+  );
+}
+
+function key(x, y, z) { return x + ',' + y + ',' + z; }
+
+function addBlock(x, y, z, type, isTop) {
+  world.set(key(x, y, z), type);
+  const mat = getMaterial(type, isTop);
+  const mesh = new THREE.Mesh(cubeGeo, mat);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  meshMap.set(key(x, y, z), mesh);
+}
+
+function removeBlockAt(x, y, z) {
+  const k = key(x, y, z);
+  if (!world.has(k)) return;
+  const mesh = meshMap.get(k);
+  scene.remove(mesh);
+  meshMap.delete(k);
+  world.delete(k);
+}
+
+// 지형 생성
+for (let x = -WORLD_SIZE/2; x < WORLD_SIZE/2; x++) {
+  for (let z = -WORLD_SIZE/2; z < WORLD_SIZE/2; z++) {
+    const h = simpleNoise(x, z);
+    for (let y = 0; y <= h; y++) {
+      let type = 'stone';
+      if (y === h) type = h <= 1 ? 'sand' : 'grass';
+      else if (y >= h - 2) type = 'dirt';
+      addBlock(x, y, z, type, y === h);
+    }
+  }
+}
+
+// 나무 몇 그루 심기
+function placeTree(x, z) {
+  const h = simpleNoise(x, z);
+  if (h <= 1) return; // 물가엔 스킵
+  for (let y = h + 1; y <= h + 3; y++) addBlock(x, y, z, 'wood', false);
+  for (let ty = h + 3; ty <= h + 4; ty++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (!world.has(key(x+dx, ty, z+dz))) addBlock(x+dx, ty, z+dz, 'grass', true);
+      }
+    }
+  }
+}
+for (let i = 0; i < 6; i++) {
+  const tx = Math.floor((Math.random() - 0.5) * WORLD_SIZE * 0.7);
+  const tz = Math.floor((Math.random() - 0.5) * WORLD_SIZE * 0.7);
+  placeTree(tx, tz);
+}
+
+// ------------------------------------------------------------
+// 포인터 락 + 이동
+// ------------------------------------------------------------
+const blocker = document.getElementById('blocker');
+let yaw = 0, pitch = 0;
+let locked = false;
+
+blocker.addEventListener('click', () => {
+  renderer.domElement.requestPointerLock();
+});
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === renderer.domElement;
+  blocker.classList.toggle('hidden', locked);
+});
+document.addEventListener('mousemove', (e) => {
+  if (!locked) return;
+  yaw -= e.movementX * 0.0022;
+  pitch -= e.movementY * 0.0022;
+  pitch = Math.max(-Math.PI/2 + 0.01, Math.min(Math.PI/2 - 0.01, pitch));
+});
+
+const keys = {};
+document.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  const num = parseInt(e.key);
+  if (num >= 1 && num <= BLOCK_KEYS.length) selectBlock(BLOCK_KEYS[num - 1]);
+});
+document.addEventListener('keyup', (e) => keys[e.code] = false);
+
+hotbar.addEventListener('click', (e) => {
+  const slot = e.target.closest('.slot');
+  if (slot) selectBlock(slot.dataset.key);
+});
+
+// ------------------------------------------------------------
+// 블록 부수기 / 놓기 (레이캐스트)
+// ------------------------------------------------------------
+const raycaster = new THREE.Raycaster();
+raycaster.far = 8;
+const centerVec = new THREE.Vector2(0, 0);
+
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (!locked) return;
+  raycaster.setFromCamera(centerVec, camera);
+  const hits = raycaster.intersectObjects([...meshMap.values()]);
+  if (hits.length === 0) return;
+  const hit = hits[0];
+  const pos = hit.object.position;
+
+  if (e.button === 0) {
+    // 좌클릭: 부수기
+    removeBlockAt(pos.x, pos.y, pos.z);
+  } else if (e.button === 2) {
+    // 우클릭: 놓기 (부딪힌 면 바깥쪽에)
+    const normal = hit.face.normal;
+    const nx = Math.round(pos.x + normal.x);
+    const ny = Math.round(pos.y + normal.y);
+    const nz = Math.round(pos.z + normal.z);
+    if (!world.has(key(nx, ny, nz))) {
+      addBlock(nx, ny, nz, currentBlock, true);
+    }
+  }
+});
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ------------------------------------------------------------
+// 메인 루프
+// ------------------------------------------------------------
+const velocity = new THREE.Vector3();
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  camera.rotation.order = 'YXZ';
+  camera.rotation.y = yaw;
+  camera.rotation.x = pitch;
+
+  const speed = 8;
+  const forward = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)).multiplyScalar(-1);
+  const right = new THREE.Vector3(Math.sin(yaw + Math.PI/2), 0, Math.cos(yaw + Math.PI/2)).multiplyScalar(-1);
+
+  velocity.set(0, 0, 0);
+  if (keys['KeyW']) velocity.add(forward);
+  if (keys['KeyS']) velocity.sub(forward);
+  if (keys['KeyA']) velocity.sub(right);
+  if (keys['KeyD']) velocity.add(right);
+  if (velocity.lengthSq() > 0) velocity.normalize().multiplyScalar(speed * dt);
+  if (keys['Space']) velocity.y += speed * dt;
+  if (keys['ShiftLeft']) velocity.y -= speed * dt;
+
+  camera.position.add(velocity);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
